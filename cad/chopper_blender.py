@@ -78,7 +78,7 @@ PARAMS = {
     "motor_d": 24.2,
     "motor_len": 30.0,
     "motor_shaft_d": 2.0,
-    "motor_shaft_len": 10.0,
+    "motor_shaft_len": 10.0,   # PROCUREMENT SPEC - see check()
 
     # Motor mount
     "mount_t": 4.0,
@@ -89,6 +89,7 @@ PARAMS = {
     "bracket_w": 70.0,
     "bracket_h": 46.0,
 
+    "shaft_pocket_depth": 2.5,  # blind, takes the shaft tip
     "oring_w": 1.2,        # shaft seal cord thickness
     "segments": 64,
 }
@@ -214,7 +215,13 @@ def build_port_plate(p):
     # the one stationary port the disc holes sweep past, bored right through
     _bool(body, _cyl("c", p["port_d"], (t + p["barb_len"]) * 3,
                      loc=(p["hole_r"], 0, t), seg=seg))
-    _bool(body, _cyl("c", p["shaft_d"] + 2.0, t * 3, loc=(0, 0, t / 2), seg=seg))
+    # The shaft overshoots the disc, so the plate needs somewhere to put the
+    # tip. A BLIND pocket, opening on the sealing face only: bored through,
+    # it would vent the plenum to atmosphere straight up the shaft, which is
+    # a leak nobody would see and the O-ring below could not help with.
+    pocket = p["shaft_pocket_depth"]
+    _bool(body, _cyl("c", p["shaft_d"] + 2.0, pocket,
+                     loc=(0, 0, pocket / 2), seg=seg))
     _bolts(body, p, t, t / 2)
     return body
 
@@ -375,6 +382,35 @@ def check(p):
             f"plenum cavity ({p['plenum_d']} mm) does not reach the hole circle "
             f"({p['hole_r'] * 2 + p['hole_d']:.1f} mm needed); an aligned hole "
             f"would open onto solid wall")
+    # How far the shaft must reach from the motor's face, with the can
+    # recessed into the mount bore: across the plenum back wall, the disc
+    # cavity, the running gap, and fully through the disc.
+    reach = (p["plenum_floor"] + p["plenum_depth"] + 0.3 + p["disc_t"])
+    if p["motor_shaft_len"] < reach:
+        problems.append(
+            f"motor shaft is {p['motor_shaft_len']} mm but must reach "
+            f"{reach:.1f} mm to pass the plenum and engage the disc; with a "
+            f"shorter shaft the motor cannot turn the chopper at all. This is "
+            f"a motor you BUY, so it is a purchase spec, not a print setting")
+    elif p["motor_shaft_len"] < reach + 1.0:
+        problems.append(
+            f"motor shaft is {p['motor_shaft_len']} mm against a {reach:.1f} mm "
+            f"reach: under 1 mm of engagement in the disc. Specify a longer "
+            f"shaft or a coupler")
+    # `reach` already spans the disc, so the overshoot past the sealing
+    # face is simply what is left. Adding disc_t again double-counted it
+    # and refused a stack that was fine.
+    over = p["motor_shaft_len"] - reach
+    if over > p["shaft_pocket_depth"]:
+        problems.append(
+            f"the shaft overshoots the disc by {over:.1f} mm into a "
+            f"{p['shaft_pocket_depth']} mm pocket; it will bottom out and lift "
+            f"the disc off its seal")
+    if p["shaft_pocket_depth"] > p["plate_t"] - 1.0:
+        problems.append(
+            f"shaft pocket {p['shaft_pocket_depth']} mm leaves under 1 mm in a "
+            f"{p['plate_t']} mm plate; bored through it vents the plenum to "
+            f"atmosphere up the shaft")
     if p["bleed_socket_d"] >= p["bleed_boss_d"] - 1.5:
         problems.append(
             f"bleed socket ({p['bleed_socket_d']} mm) leaves under 0.75 mm of "
@@ -397,6 +433,9 @@ def report(p):
     print(f"  bleed inserts         {p['bleed_sizes']} mm")
     for rpm in (500, 1000, 3000, 6000, 10000):
         print(f"  {rpm:6d} RPM           {p['holes'] * rpm / 60:7.0f} Hz")
+    reach = p["plenum_floor"] + p["plenum_depth"] + 0.3 + p["disc_t"]
+    print(f"  motor shaft needed    {reach:.1f} mm min, "
+          f"{p['motor_shaft_len']:.1f} mm specified")
     for L in (0.25, 0.5, 1.0):
         print(f"  hose {L:4.2f} m resonance  {343 / (4 * L):7.0f} Hz  <- keep clear")
 
@@ -454,8 +493,11 @@ def main():
             ob.location += mathutils.Vector(
                 (-70 + i * 16, p["plate_d"] / 2 + 20, 0))
             made.append(ob)
+        # The can slides UP into the mount's bore rather than hanging off
+        # its underside. That is 4 mm less for the shaft to cross, which is
+        # the difference between needing a special motor and not.
         for ob in build_motor_ref(p):
-            ob.location += mathutils.Vector((0, 0, zmount))
+            ob.location += mathutils.Vector((0, 0, zmount + p["mount_t"]))
             made.append(ob)
         # Measured from the placed parts, so the tubes meet the barbs.
         made += build_hose_refs(p, plate, plen)
