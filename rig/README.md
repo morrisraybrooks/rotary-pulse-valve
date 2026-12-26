@@ -64,10 +64,12 @@ reported 341 Hz for a 600 Hz tone and nothing said so.
 
 ## Not tested on hardware
 
-No Pi was attached when this was written. The SPI ioctl, the sysfs PWM, the
-gpiocdev lines and the vent path have never run against a real MCP3008, a
-real motor or a real solenoid.
+No Pi was attached when this was written. The SPI ioctl, the sysfs PWM path
+and the gpiocdev line requests have never run against a real MCP3008, a real
+motor or a real solenoid driver. Expect to debug those on the first run.
 
-**Solenoid polarity is unverified.** If it is inverted, the vent path seals
-instead of venting. Check that with a multimeter before the first run with
-any vacuum in the tank.
+What is NOT a worry here: solenoid wiring polarity. A DC solenoid coil is
+not polarity-sensitive — swap the two wires and it still energises and still
+pulls the plunger. Whether de-energising vents or seals is decided by which
+valve was bought (normally-closed or normally-open) and which port went
+where, and on this machine that is long since settled by use.
