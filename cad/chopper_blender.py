@@ -147,6 +147,20 @@ def _bool(target, cutter, op="DIFFERENCE"):
     bpy.data.objects.remove(cutter, do_unlink=True)
 
 
+def _world_bbox(ob):
+    """Measured extent, after every boolean and every move.
+
+    Placing reference parts by re-deriving the arithmetic that placed the
+    real ones put the cup hose 2.2 mm off its barb, then 4 mm short of it.
+    Measuring the geometry cannot drift from the geometry.
+    """
+    import mathutils
+    cs = [ob.matrix_world @ mathutils.Vector(c) for c in ob.bound_box]
+    return (min(c.x for c in cs), max(c.x for c in cs),
+            min(c.y for c in cs), max(c.y for c in cs),
+            min(c.z for c in cs), max(c.z for c in cs))
+
+
 def _bolts(body, p, h, zc):
     for i in range(4):
         a = math.pi / 2 * i
@@ -278,17 +292,25 @@ def build_motor_mount(p):
 
 
 def build_bracket(p):
-    """Bolts the stack to a panel. Slots, not holes, so it can be shimmed."""
+    """Base plate. Joins the stack on the same four bolts, and the motor
+    can hangs through its middle. Slots at the corners bolt it to a panel,
+    so the whole valve can be shimmed square without redrilling.
+
+    The first version was a side plate whose motor cradle sat at y=34 while
+    the motor sat at y=0: it held nothing. Caught by looking at the render,
+    not by the manifold check, because wrong-but-solid is still solid.
+    """
     t, w, h, seg = p["bracket_t"], p["bracket_w"], p["bracket_h"], p["segments"]
-    body = _box("bracket", w, t, h, loc=(0, 0, h / 2))
+    body = _box("bracket", w, h, t, loc=(0, 0, t / 2))
+    # the motor can passes straight through
+    _bool(body, _cyl("c", p["motor_d"] + 0.6, t * 3, loc=(0, 0, t / 2), seg=seg))
+    # joins the stack on the same bolt circle
+    _bolts(body, p, t, t / 2)
+    # panel slots at the corners
     for sx in (-1, 1):
-        for sz in (0.28, 0.72):
-            cut = _box("c", 10.0, t * 3, p["bolt_d"],
-                       loc=(sx * (w / 2 - 9), 0, h * sz))
-            _bool(body, cut)
-    # cradle for the motor can
-    _bool(body, _cyl("c", p["motor_d"] + 0.6, t * 3, loc=(0, 0, h * 0.5),
-                     rot=(math.pi / 2, 0, 0), seg=seg))
+        for sy in (-1, 1):
+            _bool(body, _box("c", 11.0, p["bolt_d"], t * 3,
+                             loc=(sx * (w / 2 - 8), sy * (h / 2 - 5), t / 2)))
     return body
 
 
@@ -302,21 +324,30 @@ def build_motor_ref(p):
     return [can, sh]
 
 
-def build_hose_refs(p):
-    """Reference only - shows where the tubes run and how long they may be.
+def build_hose_refs(p, plate, plen, engage=6.0):
+    """Reference only - shows where the tubes run and that they reach.
 
-    Hose length is not cosmetic. A quarter-wave resonance of 343/(4*L)
-    sits inside the target band: 0.5 m peaks at 171 Hz. Keep it short,
-    keep it fixed, and write its length on every measurement.
+    Positions come from the MEASURED bounding boxes of the parts the hoses
+    push onto, so they cannot drift from the barbs. `engage` is how far the
+    tube swallows the barb.
+
+    Hose length is not cosmetic. A quarter-wave resonance of 343/(4*L) sits
+    inside the target band: 0.5 m peaks at 172 Hz. Keep it short, keep it
+    fixed, and write its length on every measurement.
     """
-    seg, out = p["segments"], []
-    tank = _cyl("hose_tank_REF", p["barb_od"] + 1.6, 40.0,
-                loc=(p["hole_r"], 0, p["plate_t"] + 28.0), seg=seg)
-    cup = _cyl("hose_cup_REF", p["barb_od"] + 1.6, 40.0,
-               loc=(p["plate_d"] / 2 + 26.0, 0, -p["plenum_depth"] / 2),
+    seg, L = p["segments"], 40.0
+    bore = p["barb_od"] + 1.6
+    pbb, lbb = _world_bbox(plate), _world_bbox(plen)
+    # tank barb points +Z off the port plate
+    tank = _cyl("hose_tank_REF", bore, L,
+                loc=(p["hole_r"], 0, pbb[5] - engage + L / 2), seg=seg)
+    # cup barb points +X off the plenum
+    cz = (lbb[4] + lbb[5]) / 2
+    cup = _cyl("hose_cup_REF", bore, L,
+               loc=(lbb[1] - engage + L / 2, 0, cz),
                rot=(0, math.pi / 2, 0), seg=seg)
-    out += [tank, cup]
-    return out
+    return [tank, cup]
+
 
 # ------------------------------------------------------------------ checks
 
@@ -416,7 +447,8 @@ def main():
         zmount = (-p["disc_t"] - 0.3
                   - (p["plenum_floor"] + p["plenum_depth"]) - p["mount_t"])
         mount.location += mathutils.Vector((0, 0, zmount))
-        brack.location += mathutils.Vector((0, 34, zmount - p["motor_len"]))
+        zbrack = zmount - p["bracket_t"]
+        brack.location += mathutils.Vector((0, 0, zbrack))
         made += [plate, disc, plen, mount, brack]
         for i, ob in enumerate(inserts):
             ob.location += mathutils.Vector(
@@ -425,7 +457,8 @@ def main():
         for ob in build_motor_ref(p):
             ob.location += mathutils.Vector((0, 0, zmount))
             made.append(ob)
-        made += build_hose_refs(p)
+        # Measured from the placed parts, so the tubes meet the barbs.
+        made += build_hose_refs(p, plate, plen)
 
     for ob in made:
         for c in list(ob.users_collection):
