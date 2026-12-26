@@ -1,26 +1,37 @@
-"""Rotary pulse valve - chopper assembly, for Blender.
+"""Rotary pulse valve - full assembly, for Blender.
 
 Open Blender, go to the Scripting workspace, open this file, press Run.
-Change the numbers in PARAMS and run it again; it clears its own objects
-first, so you can iterate without tidying up.
+Change PARAMS or MODE and run again; it clears its own objects first, so
+you can iterate without tidying up.
 
-Units are millimetres. The scene is set to millimetres so exported STL
+Units are millimetres. The scene is set to millimetres so an STL export
 lands at the right size in a slicer.
 
-Flow path:
+    MODE = "print"      parts laid flat, mating faces down, ready to slice
+    MODE = "assembly"   stacked as built, with motor and hoses for reference
 
-    tank -> port plate port -> (disc hole aligned) -> plenum -> cup
-                                                        |
-                                                        +-> bleed -> atmosphere
+STACK, tank to body:
+
+    tank hose -> port_plate -> [disc] -> plenum -> cup hose
+                                           |
+                                           +-> bleed insert -> atmosphere
+                                           |
+                                        shaft bore -> motor_mount -> motor
 
 The disc seals against the port plate FACE. Vacuum in the plenum pulls the
 disc onto the plate, so the pressure difference provides its own seal
-force - which is why the shaft hole is a slip fit with axial float rather
-than a rigid clamp.
+force. That is why the disc's shaft hole is a slip fit with axial float
+and not a rigid clamp: let it float and it seals itself.
 
 US 4,881,574 (expired) seals on the disc PERIPHERY, with the holes inboard
-of a continuous outer edge. That is kept here: the script refuses to build
-a disc whose holes break the rim.
+of a continuous rim. Kept here, and the script refuses to build a disc
+that breaks it.
+
+THE SHAFT BORE IS A LEAK. The motor shaft passes through the plenum's back
+wall, so that clearance bleeds plenum to atmosphere alongside the
+calibrated bleed orifice. An O-ring groove is modelled for it. Whatever
+leaks there ADDS to the bleed, so the real bleed is not the number
+stamped on the insert until it has been measured.
 
 Print the disc and the port plate with their MATING FACES DOWN on the bed.
 A smooth bed face seals far better than a printed top surface, and that
@@ -28,8 +39,9 @@ joint is the entire mechanism.
 """
 
 import bpy
-import bmesh
 import math
+
+MODE = "assembly"          # "print" or "assembly"
 
 PARAMS = {
     # Chopper disc
@@ -44,28 +56,49 @@ PARAMS = {
     "plate_t": 4.0,
     "plate_d": 56.0,
     "port_d": 3.0,         # match hole_d
-    "tank_barb_d": 6.0,
     "bolt_r": 24.0,
     "bolt_d": 3.2,         # M3 clearance
 
     # Plenum - every cm3 here costs amplitude, keep it mean
     "plenum_depth": 3.0,
     "plenum_d": 34.0,
-    "cup_barb_d": 6.0,
-    "bleed_d": 0.8,        # swap to tune mean pressure
+    "plenum_floor": 3.0,   # back wall, carries the shaft bore
+    "bleed_boss_d": 10.0,  # socket the bleed insert pushes into
+    "bleed_socket_d": 6.0,
+
+    # Hose barbs - for 6 mm ID silicone
+    "barb_id": 4.0,        # through-bore
+    "barb_od": 6.4,        # ridge diameter
+    "barb_len": 12.0,
+
+    # Bleed inserts - print one of each and swap them
+    "bleed_sizes": [0.5, 0.8, 1.2, 1.6],
+
+    # Motor (reference geometry, not printed)
+    "motor_d": 24.2,
+    "motor_len": 30.0,
+    "motor_shaft_d": 2.0,
+    "motor_shaft_len": 10.0,
 
     # Motor mount
-    "motor_d": 24.2,       # N20-class can
     "mount_t": 4.0,
+    "standoff_d": 7.0,
 
+    # Bracket - bolts the stack to a panel
+    "bracket_t": 4.0,
+    "bracket_w": 70.0,
+    "bracket_h": 46.0,
+
+    "oring_w": 1.2,        # shaft seal cord thickness
     "segments": 64,
 }
 
 COLLECTION = "chopper"
 
+# ---------------------------------------------------------------- helpers
+
 
 def _clear():
-    """Remove anything this script made last time."""
     col = bpy.data.collections.get(COLLECTION)
     if col:
         for ob in list(col.objects):
@@ -78,14 +111,34 @@ def _clear():
 
 def _cyl(name, d, h, loc=(0, 0, 0), rot=(0, 0, 0), seg=64):
     bpy.ops.mesh.primitive_cylinder_add(
-        vertices=seg, radius=d / 2.0, depth=h, location=loc, rotation=rot)
+        vertices=seg, radius=max(d, 0.01) / 2.0, depth=h,
+        location=loc, rotation=rot)
     ob = bpy.context.active_object
     ob.name = name
     return ob
 
 
-def _boolean(target, cutter, op="DIFFERENCE"):
-    m = target.modifiers.new(name="bool", type="BOOLEAN")
+def _cone(name, d1, d2, h, loc=(0, 0, 0), rot=(0, 0, 0), seg=64):
+    bpy.ops.mesh.primitive_cone_add(
+        vertices=seg, radius1=d1 / 2.0, radius2=d2 / 2.0, depth=h,
+        location=loc, rotation=rot)
+    ob = bpy.context.active_object
+    ob.name = name
+    return ob
+
+
+def _box(name, x, y, z, loc=(0, 0, 0)):
+    bpy.ops.mesh.primitive_cube_add(size=1, location=loc)
+    ob = bpy.context.active_object
+    ob.name = name
+    ob.scale = (x, y, z)
+    bpy.context.view_layer.objects.active = ob
+    bpy.ops.object.transform_apply(scale=True)
+    return ob
+
+
+def _bool(target, cutter, op="DIFFERENCE"):
+    m = target.modifiers.new(name="b", type="BOOLEAN")
     m.operation = op
     m.object = cutter
     m.solver = "EXACT"
@@ -94,69 +147,182 @@ def _boolean(target, cutter, op="DIFFERENCE"):
     bpy.data.objects.remove(cutter, do_unlink=True)
 
 
-def build_disc(p, col):
+def _bolts(body, p, h, zc):
+    for i in range(4):
+        a = math.pi / 2 * i
+        x, y = p["bolt_r"] * math.cos(a), p["bolt_r"] * math.sin(a)
+        _bool(body, _cyl("c", p["bolt_d"], h * 3, loc=(x, y, zc),
+                         seg=p["segments"]))
+
+
+def _barb(name, p, seg):
+    """A stepped hose barb, pointing +Z from z=0, with a through bore."""
+    L, od, rt = p["barb_len"], p["barb_od"], p["barb_od"] - 1.2
+    body = _cyl(name, rt, L, loc=(0, 0, L / 2), seg=seg)
+    n = 3
+    for i in range(n):
+        z = L * (i + 0.45) / n
+        ridge = _cone("r", od, rt, L / (n * 2.2), loc=(0, 0, z), seg=seg)
+        m = body.modifiers.new(name="u", type="BOOLEAN")
+        m.operation, m.object, m.solver = "UNION", ridge, "EXACT"
+        bpy.context.view_layer.objects.active = body
+        bpy.ops.object.modifier_apply(modifier=m.name)
+        bpy.data.objects.remove(ridge, do_unlink=True)
+    _bool(body, _cyl("c", p["barb_id"], L * 3, loc=(0, 0, L / 2), seg=seg))
+    return body
+
+# ------------------------------------------------------------------ parts
+
+
+def build_disc(p):
     t, seg = p["disc_t"], p["segments"]
     body = _cyl("disc", p["disc_d"], t, loc=(0, 0, t / 2), seg=seg)
-    _boolean(body, _cyl("c", p["shaft_d"], t * 3, loc=(0, 0, t / 2), seg=seg))
+    _bool(body, _cyl("c", p["shaft_d"], t * 3, loc=(0, 0, t / 2), seg=seg))
     for i in range(p["holes"]):
         a = 2 * math.pi * i / p["holes"]
-        x, y = p["hole_r"] * math.cos(a), p["hole_r"] * math.sin(a)
-        _boolean(body, _cyl("c", p["hole_d"], t * 3, loc=(x, y, t / 2), seg=seg))
+        _bool(body, _cyl("c", p["hole_d"], t * 3,
+                         loc=(p["hole_r"] * math.cos(a),
+                              p["hole_r"] * math.sin(a), t / 2), seg=seg))
     return body
 
 
-def build_port_plate(p, col):
+def build_port_plate(p):
+    """Tank side. Sealing face is z=0; barb stands off the back."""
     t, seg = p["plate_t"], p["segments"]
     body = _cyl("port_plate", p["plate_d"], t, loc=(0, 0, t / 2), seg=seg)
-    # the one stationary port the disc holes sweep past
-    _boolean(body, _cyl("c", p["port_d"], t * 3,
-                        loc=(p["hole_r"], 0, t / 2), seg=seg))
-    # tank fitting, counterbored from the back
-    _boolean(body, _cyl("c", p["tank_barb_d"], t - 1.2,
-                        loc=(p["hole_r"], 0, t - (t - 1.2) / 2 + 0.001), seg=seg))
-    _boolean(body, _cyl("c", p["shaft_d"] + 2.0, t * 3, loc=(0, 0, t / 2), seg=seg))
-    for i in range(4):
-        a = math.pi / 2 * i
-        x, y = p["bolt_r"] * math.cos(a), p["bolt_r"] * math.sin(a)
-        _boolean(body, _cyl("c", p["bolt_d"], t * 3, loc=(x, y, t / 2), seg=seg))
+    barb = _barb("pp_barb", p, seg)
+    barb.location = (p["hole_r"], 0, t)
+    m = body.modifiers.new(name="u", type="BOOLEAN")
+    m.operation, m.object, m.solver = "UNION", barb, "EXACT"
+    bpy.context.view_layer.objects.active = body
+    bpy.ops.object.modifier_apply(modifier=m.name)
+    bpy.data.objects.remove(barb, do_unlink=True)
+    # the one stationary port the disc holes sweep past, bored right through
+    _bool(body, _cyl("c", p["port_d"], (t + p["barb_len"]) * 3,
+                     loc=(p["hole_r"], 0, t), seg=seg))
+    _bool(body, _cyl("c", p["shaft_d"] + 2.0, t * 3, loc=(0, 0, t / 2), seg=seg))
+    _bolts(body, p, t, t / 2)
     return body
 
 
-def build_plenum(p, col):
-    floor = 2.0
-    h = p["plenum_depth"] + floor
-    seg = p["segments"]
+def build_plenum(p):
+    """Disc cavity, cup barb, bleed socket, and the shaft bore."""
+    fl, dep, seg = p["plenum_floor"], p["plenum_depth"], p["segments"]
+    h = fl + dep
     body = _cyl("plenum", p["plate_d"], h, loc=(0, 0, h / 2), seg=seg)
+
+    # bleed boss, standing proud so the insert has something to grip
+    boss = _cyl("bb", p["bleed_boss_d"], 8.0,
+                loc=(0, p["plate_d"] / 2 - 2, fl + dep / 2),
+                rot=(math.pi / 2, 0, 0), seg=seg)
+    m = body.modifiers.new(name="u", type="BOOLEAN")
+    m.operation, m.object, m.solver = "UNION", boss, "EXACT"
+    bpy.context.view_layer.objects.active = body
+    bpy.ops.object.modifier_apply(modifier=m.name)
+    bpy.data.objects.remove(boss, do_unlink=True)
+
+    # cup barb, out the side
+    barb = _barb("pl_barb", p, seg)
+    barb.location = (p["plate_d"] / 2 - 2, 0, fl + dep / 2)
+    barb.rotation_euler = (0, math.pi / 2, 0)
+    m = body.modifiers.new(name="u", type="BOOLEAN")
+    m.operation, m.object, m.solver = "UNION", barb, "EXACT"
+    bpy.context.view_layer.objects.active = body
+    bpy.ops.object.modifier_apply(modifier=m.name)
+    bpy.data.objects.remove(barb, do_unlink=True)
+
     # the cavity the aligned disc hole dumps into
-    _boolean(body, _cyl("c", p["plenum_d"], p["plenum_depth"] + 1,
-                        loc=(0, 0, floor + (p["plenum_depth"] + 1) / 2), seg=seg))
-    mid = floor + p["plenum_depth"] / 2
-    # cup port, out the side
-    _boolean(body, _cyl("c", p["cup_barb_d"], p["plate_d"] + 2,
-                        loc=(0, 0, mid), rot=(0, math.pi / 2, 0), seg=seg))
-    # bleed to atmosphere - this is the return stroke
-    _boolean(body, _cyl("c", p["bleed_d"], p["plate_d"] + 2,
-                        loc=(0, 0, mid), rot=(math.pi / 2, 0, 0), seg=seg))
-    for i in range(4):
-        a = math.pi / 2 * i
-        x, y = p["bolt_r"] * math.cos(a), p["bolt_r"] * math.sin(a)
-        _boolean(body, _cyl("c", p["bolt_d"], h * 3, loc=(x, y, h / 2), seg=seg))
+    _bool(body, _cyl("c", p["plenum_d"], dep + 1,
+                     loc=(0, 0, fl + (dep + 1) / 2), seg=seg))
+    mid = fl + dep / 2
+    # cup bore
+    _bool(body, _cyl("c", p["barb_id"], (p["plate_d"] + p["barb_len"]) * 3,
+                     loc=(0, 0, mid), rot=(0, math.pi / 2, 0), seg=seg))
+    # bleed socket - the insert push-fits in here
+    _bool(body, _cyl("c", p["bleed_socket_d"], 12.0,
+                     loc=(0, p["plate_d"] / 2 + 1, mid),
+                     rot=(math.pi / 2, 0, 0), seg=seg))
+    # shaft bore through the back wall, with an O-ring groove
+    _bool(body, _cyl("c", p["shaft_d"] + 0.3, fl * 3, loc=(0, 0, fl / 2), seg=seg))
+    _bool(body, _cyl("c", p["shaft_d"] + 0.3 + p["oring_w"] * 2, p["oring_w"],
+                     loc=(0, 0, fl - p["oring_w"]), seg=seg))
+    _bolts(body, p, h, h / 2)
     return body
 
 
-def build_motor_mount(p, col):
+def build_bleed_inserts(p):
+    """One push-fit insert per orifice size. Print the set, swap to tune."""
+    seg, out = p["segments"], []
+    for d in p["bleed_sizes"]:
+        L = 10.0
+        ob = _cyl(f"bleed_{str(d).replace('.', 'p')}",
+                  p["bleed_socket_d"] - 0.15, L, loc=(0, 0, L / 2), seg=seg)
+        # a grip flange so it can be pulled back out
+        fl = _cyl("f", p["bleed_socket_d"] + 3.0, 2.0, loc=(0, 0, L - 1.0), seg=seg)
+        m = ob.modifiers.new(name="u", type="BOOLEAN")
+        m.operation, m.object, m.solver = "UNION", fl, "EXACT"
+        bpy.context.view_layer.objects.active = ob
+        bpy.ops.object.modifier_apply(modifier=m.name)
+        bpy.data.objects.remove(fl, do_unlink=True)
+        _bool(ob, _cyl("c", d, L * 3, loc=(0, 0, L / 2), seg=seg))
+        out.append(ob)
+    return out
+
+
+def build_motor_mount(p):
     t, seg = p["mount_t"], p["segments"]
     body = _cyl("motor_mount", p["plate_d"], t, loc=(0, 0, t / 2), seg=seg)
-    _boolean(body, _cyl("c", p["motor_d"], t * 3, loc=(0, 0, t / 2), seg=seg))
-    for i in range(4):
-        a = math.pi / 2 * i
-        x, y = p["bolt_r"] * math.cos(a), p["bolt_r"] * math.sin(a)
-        _boolean(body, _cyl("c", p["bolt_d"], t * 3, loc=(x, y, t / 2), seg=seg))
+    _bool(body, _cyl("c", p["motor_d"], t * 3, loc=(0, 0, t / 2), seg=seg))
+    _bolts(body, p, t, t / 2)
     return body
+
+
+def build_bracket(p):
+    """Bolts the stack to a panel. Slots, not holes, so it can be shimmed."""
+    t, w, h, seg = p["bracket_t"], p["bracket_w"], p["bracket_h"], p["segments"]
+    body = _box("bracket", w, t, h, loc=(0, 0, h / 2))
+    for sx in (-1, 1):
+        for sz in (0.28, 0.72):
+            cut = _box("c", 10.0, t * 3, p["bolt_d"],
+                       loc=(sx * (w / 2 - 9), 0, h * sz))
+            _bool(body, cut)
+    # cradle for the motor can
+    _bool(body, _cyl("c", p["motor_d"] + 0.6, t * 3, loc=(0, 0, h * 0.5),
+                     rot=(math.pi / 2, 0, 0), seg=seg))
+    return body
+
+
+def build_motor_ref(p):
+    """Reference only - do not print. Shows the can and shaft."""
+    seg = p["segments"]
+    can = _cyl("motor_REF", p["motor_d"], p["motor_len"],
+               loc=(0, 0, -p["motor_len"] / 2), seg=seg)
+    sh = _cyl("shaft_REF", p["motor_shaft_d"], p["motor_shaft_len"],
+              loc=(0, 0, p["motor_shaft_len"] / 2), seg=seg)
+    return [can, sh]
+
+
+def build_hose_refs(p):
+    """Reference only - shows where the tubes run and how long they may be.
+
+    Hose length is not cosmetic. A quarter-wave resonance of 343/(4*L)
+    sits inside the target band: 0.5 m peaks at 171 Hz. Keep it short,
+    keep it fixed, and write its length on every measurement.
+    """
+    seg, out = p["segments"], []
+    tank = _cyl("hose_tank_REF", p["barb_od"] + 1.6, 40.0,
+                loc=(p["hole_r"], 0, p["plate_t"] + 28.0), seg=seg)
+    cup = _cyl("hose_cup_REF", p["barb_od"] + 1.6, 40.0,
+               loc=(p["plate_d"] / 2 + 26.0, 0, -p["plenum_depth"] / 2),
+               rot=(0, math.pi / 2, 0), seg=seg)
+    out += [tank, cup]
+    return out
+
+# ------------------------------------------------------------------ checks
 
 
 def check(p):
-    """Refuse geometry that would break the seal or the print."""
+    """Refuse geometry that would quietly not work."""
     problems = []
     rim = p["disc_d"] / 2 - (p["hole_r"] + p["hole_d"] / 2)
     if rim < 2.0:
@@ -169,10 +335,21 @@ def check(p):
             f"only {gap:.1f} mm of land between holes against a {p['hole_d']} mm "
             f"hole; the port is never fully shut, so the cup sees a steady "
             f"draw instead of a pulse")
-    if p["bleed_d"] >= p["hole_d"]:
+    if max(p["bleed_sizes"]) >= p["hole_d"]:
         problems.append(
-            f"bleed ({p['bleed_d']} mm) is not smaller than the chopper hole "
-            f"({p['hole_d']} mm); the plenum will never reach vacuum")
+            f"largest bleed ({max(p['bleed_sizes'])} mm) is not smaller than the "
+            f"chopper hole ({p['hole_d']} mm); the plenum will never reach vacuum")
+    if p["plenum_d"] < p["hole_r"] * 2 + p["hole_d"]:
+        problems.append(
+            f"plenum cavity ({p['plenum_d']} mm) does not reach the hole circle "
+            f"({p['hole_r'] * 2 + p['hole_d']:.1f} mm needed); an aligned hole "
+            f"would open onto solid wall")
+    if p["bleed_socket_d"] >= p["bleed_boss_d"] - 1.5:
+        problems.append(
+            f"bleed socket ({p['bleed_socket_d']} mm) leaves under 0.75 mm of "
+            f"wall in a {p['bleed_boss_d']} mm boss; it will split")
+    if p["disc_d"] >= p["plenum_d"] + 2 and p["plenum_d"] < p["disc_d"]:
+        pass  # disc overhangs the cavity by design - that is the seal land
     return problems
 
 
@@ -181,12 +358,18 @@ def report(p):
     rim = p["disc_d"] / 2 - (p["hole_r"] + p["hole_d"] / 2)
     gap = 2 * math.pi * p["hole_r"] / p["holes"] - p["hole_d"]
     print("--- chopper ---")
+    print(f"  mode                  {MODE}")
     print(f"  holes                 {p['holes']}")
     print(f"  peripheral seal rim   {rim:.1f} mm")
     print(f"  land between holes    {gap:.1f} mm")
     print(f"  plenum volume         {vol:.2f} cm3")
+    print(f"  bleed inserts         {p['bleed_sizes']} mm")
     for rpm in (500, 1000, 3000, 6000, 10000):
         print(f"  {rpm:6d} RPM           {p['holes'] * rpm / 60:7.0f} Hz")
+    for L in (0.25, 0.5, 1.0):
+        print(f"  hose {L:4.2f} m resonance  {343 / (4 * L):7.0f} Hz  <- keep clear")
+
+# -------------------------------------------------------------------- main
 
 
 def main():
@@ -198,25 +381,59 @@ def main():
             print("REFUSED: " + s)
         raise ValueError("geometry rejected; fix PARAMS and run again")
 
-    scene = bpy.context.scene
-    scene.unit_settings.system = "METRIC"
-    scene.unit_settings.scale_length = 0.001
-    scene.unit_settings.length_unit = "MILLIMETERS"
+    sc = bpy.context.scene
+    sc.unit_settings.system = "METRIC"
+    sc.unit_settings.scale_length = 0.001
+    sc.unit_settings.length_unit = "MILLIMETERS"
 
     col = _clear()
-    parts = [
-        (build_disc(p, col), (0, 0)),
-        (build_port_plate(p, col), (70, 0)),
-        (build_plenum(p, col), (0, 70)),
-        (build_motor_mount(p, col), (70, 70)),
-    ]
-    for ob, (x, y) in parts:
-        ob.location.x += x
-        ob.location.y += y
+    made = []
+
+    disc = build_disc(p)
+    plate = build_port_plate(p)
+    plen = build_plenum(p)
+    mount = build_motor_mount(p)
+    brack = build_bracket(p)
+    inserts = build_bleed_inserts(p)
+
+    if MODE == "print":
+        layout = [(disc, (0, 0, 0)), (plate, (70, 0, 0)),
+                  (plen, (0, 70, 0)), (mount, (70, 70, 0)),
+                  (brack, (-80, 0, 0))]
+        for i, ob in enumerate(inserts):
+            layout.append((ob, (-80 + i * 16, 70, 0)))
+        for ob, (x, y, z) in layout:
+            ob.location += __import__("mathutils").Vector((x, y, z))
+            made.append(ob)
+    else:
+        # Stacked as built. Tank at the top, body at the bottom.
+        # port_plate sealing face at z=0, disc just under it, plenum below.
+        import mathutils
+        plate.location += mathutils.Vector((0, 0, 0))
+        disc.location += mathutils.Vector((0, 0, -p["disc_t"] - 0.1))
+        plen.location += mathutils.Vector(
+            (0, 0, -p["disc_t"] - 0.2 - (p["plenum_floor"] + p["plenum_depth"])))
+        zmount = (-p["disc_t"] - 0.3
+                  - (p["plenum_floor"] + p["plenum_depth"]) - p["mount_t"])
+        mount.location += mathutils.Vector((0, 0, zmount))
+        brack.location += mathutils.Vector((0, 34, zmount - p["motor_len"]))
+        made += [plate, disc, plen, mount, brack]
+        for i, ob in enumerate(inserts):
+            ob.location += mathutils.Vector(
+                (-70 + i * 16, p["plate_d"] / 2 + 20, 0))
+            made.append(ob)
+        for ob in build_motor_ref(p):
+            ob.location += mathutils.Vector((0, 0, zmount))
+            made.append(ob)
+        made += build_hose_refs(p)
+
+    for ob in made:
         for c in list(ob.users_collection):
             c.objects.unlink(ob)
         col.objects.link(ob)
-    print(f"built {len(parts)} parts into collection '{COLLECTION}'")
+    printed = [o for o in made if not o.name.endswith("_REF")]
+    print(f"built {len(made)} objects ({len(printed)} printable) "
+          f"into collection '{COLLECTION}'")
 
 
 if __name__ == "__main__":
