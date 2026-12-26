@@ -1,0 +1,8 @@
+module github.com/morrisraybrooks/rotary-pulse-valve/rig
+
+go 1.26.0
+
+require (
+	github.com/warthog618/go-gpiocdev v0.10.0
+	golang.org/x/sys v0.51.0
+)
