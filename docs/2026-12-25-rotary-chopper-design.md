@@ -220,17 +220,67 @@ Only then is there anything worth designing into the harness.
   atmosphere. The design above chops the tank side. The other way round is
   worth a print.
 
+## Settled: brushed DC on PWM, and the sensor is the tachometer
+
+Morris chose a brushed DC motor on a PWM pin, reusing the pump-control
+pattern, and tuning by hand to find the setup. The objection to that was
+that commanded duty is not actual RPM, so pressure would be plotted
+against a guess.
+
+That objection dissolves: **the pressure sensor already measures the
+delivered frequency.** The chopper's rate is the dominant frequency in the
+pressure trace. Count the peaks, or FFT it, and the number falls out — and
+it is a better number than a tachometer could give, because it includes
+whatever the hose did to the pulse on the way. A motor tacho would only
+ever report what the disc did, not what reached her.
+
+So: no encoder, no hall sensor. Log pressure, read frequency off the trace.
+
+### But the rig must sample fast enough to see it
+
+    SPI clock           1 MHz
+    MCP3008 conversion  24 clocks = 24 us
+    theoretical rate    42 kSPS
+    with Go overhead    ~4 kSPS
+    Nyquist ceiling     ~2000 Hz observable
+
+Plenty — but only from a tight loop. Nothing in the existing harness
+samples anywhere near that: the e-stop ticks at 500 ms, the button at
+20 ms, the message bus at 100 Hz. All of them are far below the band and
+would alias the pulse into nonsense.
+
+The rig needs its own sampling loop at a few kHz, writing raw counts with
+timestamps and nothing else in the hot path.
+
+### THE 50 Hz PWM TRAP — read this before wiring anything
+
+`hardware/gpio/sysfspwm.go`:
+
+    // 20ms (50 Hz) is a conservative starting point for a DC pump
+    const DefaultPWMPeriod = 20 * time.Millisecond
+
+**That carrier sits inside the target band.** Drive the chopper motor from
+that default and the motor gets 50 Hz torque pulses, which will show up in
+the pressure trace as a strong 50 Hz component — indistinguishable, by
+eye, from the chopper doing something interesting at 50 Hz. It would read
+as a sweet spot. It is the PWM.
+
+The chopper motor's PWM must run **well above the measurement band —
+20 kHz is the usual choice**, and is inaudible as a bonus. That is not the
+sysfs default and must be set explicitly.
+
+The L293D also belongs to the pump; it is a 600 mA lossy part and a poor
+fit for a motor spun continuously at speed. The chopper wants its own
+driver — a small MOSFET module or a DRV8871-class part that is happy at
+20 kHz.
+
 ## Open decision
 
-**How the disc is driven, and whether the machine knows its real speed.**
+None blocking. The motor question is settled above.
 
-- *Brushed DC on a PWM pin* — simplest, reuses the existing pump-control
-  pattern, but the commanded duty is not the actual RPM, so the delivered
-  frequency is a guess.
-- *Brushless with a tachometer or hall sensor* — the machine knows the
-  frequency it is really delivering, which matters a great deal for a rig
-  whose entire purpose is finding a number.
+Still to decide when there is hardware in front of you: plenum volume,
+bearing choice, and whether the disc chops the tank side or the
+atmosphere side.
 
-For a measurement rig, knowing the real speed is close to mandatory; an
-optical tacho on a printed encoder wheel would do it for very little.
-This is unsettled and is the one decision blocking the build.
+Whether this repo goes to GitHub, and public or private, is unanswered
+and nothing has been pushed.
